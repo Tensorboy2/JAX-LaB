@@ -390,6 +390,29 @@ class Multiphase(LBMBase):
             resolved |= positive & negative
         return fluid_mask & resolved
 
+    def _wrap_periodic(self, indices, shape):
+        """
+        Wrap lattice indices along the periodic axes (force_periodic_axes) for the geometric wetting preprocessing.
+
+        Parameters
+        ----------
+        indices (numpy.ndarray): Integer node coordinates with shape (..., dim); may lie outside the domain.
+
+        shape (tuple of int): Domain shape.
+
+        Returns
+        -------
+        wrapped (numpy.ndarray): Indices taken modulo the domain size along the periodic axes.
+
+        in_bounds (numpy.ndarray): Boolean mask, True where the wrapped index lies inside the domain (always along
+        periodic axes; open axes keep their bounds).
+        """
+        wrapped = np.array(indices, copy=True)
+        for axis in self.force_periodic_axes:
+            wrapped[..., axis] %= shape[axis]
+        domain_shape = np.asarray(shape, dtype=wrapped.dtype)
+        return wrapped, np.all((wrapped >= 0) & (wrapped < domain_shape), axis=-1)
+
     def _compute_geometric_normals(self, bc, solid_mask, indices=None, source_rows=None):
         """
         Compute normals for geometric wetting using boundary data and solid mask.
@@ -435,8 +458,7 @@ class Multiphase(LBMBase):
         domain_shape = np.asarray(solid_mask.shape, dtype=np.int64)
         # Keep lattice-direction accumulation order unchanged, but evaluate every boundary node together.
         for direction in c:
-            neighbors = indices[missing_rows] + direction
-            in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
+            neighbors, in_bounds = self._wrap_periodic(indices[missing_rows] + direction, domain_shape)
             in_bounds_rows = np.flatnonzero(in_bounds)
             if len(in_bounds_rows) == 0:
                 continue
@@ -470,8 +492,7 @@ class Multiphase(LBMBase):
             unresolved_rows = np.flatnonzero(~interface)
             if len(unresolved_rows) == 0:
                 break
-            neighbors = indices[unresolved_rows] + direction
-            in_bounds = np.all((neighbors >= 0) & (neighbors < domain_shape), axis=1)
+            neighbors, in_bounds = self._wrap_periodic(indices[unresolved_rows] + direction, domain_shape)
             in_bounds_rows = np.flatnonzero(in_bounds)
             if len(in_bounds_rows) == 0:
                 continue
@@ -531,9 +552,7 @@ class Multiphase(LBMBase):
         for index, weight in stencil:
             if weight <= eps:
                 continue
-            in_bounds = (0 <= index[0] < self.nx) and (0 <= index[1] < self.ny)
-            if self.dim == 3:
-                in_bounds = in_bounds and (0 <= index[2] < self.nz)
+            index, in_bounds = self._wrap_periodic(index, solid_mask.shape)
             if not in_bounds or solid_mask[tuple(index)]:
                 return False
         return True
@@ -554,8 +573,7 @@ class Multiphase(LBMBase):
             active_rows = np.flatnonzero((weights > eps) & valid)
             if len(active_rows) == 0:
                 continue
-            active_indices = interpolation_indices[active_rows]
-            in_bounds = np.all((active_indices >= 0) & (active_indices < domain_shape), axis=1)
+            active_indices, in_bounds = self._wrap_periodic(interpolation_indices[active_rows], domain_shape)
             active_valid = np.zeros((len(active_rows),), dtype=bool)
             in_bounds_rows = np.flatnonzero(in_bounds)
             if len(in_bounds_rows) > 0:
@@ -663,6 +681,10 @@ class Multiphase(LBMBase):
         upper = lower + 1
         frac = points - floor_points
         compute_dtype = np.dtype(self.precision_policy.compute_dtype)
+        # Sample points on the far side of a periodic boundary read the nodes they wrap onto; open axes are clamped below
+        shape = (self.nx, self.ny) if self.dim == 2 else (self.nx, self.ny, self.nz)
+        lower, _ = self._wrap_periodic(lower, shape)
+        upper, _ = self._wrap_periodic(upper, shape)
 
         if self.dim == 2:
             x0 = np.clip(lower[:, 0], 0, self.nx - 1)
@@ -975,7 +997,7 @@ class Multiphase(LBMBase):
         directions = directions[np.any(directions != 0, axis=1)]
         candidates = np.asarray(indices, dtype=np.int32)[:, None, :] + directions[None, :, :]
         domain_shape = np.asarray(solid_mask.shape, dtype=np.int32)
-        in_bounds = np.all((candidates >= 0) & (candidates < domain_shape), axis=-1)
+        candidates, in_bounds = self._wrap_periodic(candidates, domain_shape)
         safe_candidates = np.clip(candidates, 0, domain_shape - 1)
         fluid = in_bounds & ~solid_mask[tuple(np.moveaxis(safe_candidates, -1, 0))]
         if not np.all(np.any(fluid, axis=1)):
